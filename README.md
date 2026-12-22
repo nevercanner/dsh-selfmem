@@ -55,7 +55,7 @@ dsh plugin --profile web add link:C:/path/to/dsh-selfmem
 { "dsh": { "profile": { "bundles": ["...", "dsh-selfmem"] } } }
 ```
 
-重启 DSH，工具表里会多出 `selfnote` / `judge` / `handoff` 三个工具。
+重启 DSH，工具表里会多出 `selfnote` / `judge` / `handoff` / `evolve_status` 四个工具。
 
 ## 用
 
@@ -95,6 +95,24 @@ handoff { action: "history", n: 5 }
 
 写的时候把"下一轮第一件事做什么"说清楚，光写"干到哪了"没用。
 
+## 自进化节奏
+
+不靠模型自己想起来要复盘——每累计 N 个真人回合，快照里自动注入一段「自进化到期」提醒，
+让模型在本回合收尾前用三本账做一次自我进化：写自我笔记、核到期判断、留交接条。做完调用
+`evolve_status` complete 复位计数。
+
+节奏器不直接调 LLM 做复盘（旧版 review 直接调 LLM 经常 timeout），只负责数回合和注入提醒，
+由主 LLM 自己决定记什么。计数状态落盘到 `~/.dsh/selfmem-evolve.json`（原子写），重启不归零。
+
+- 只数真人消息回合，插件注入/唤醒不计入。
+- 同一回合多次收尾只计一次（幂等）。
+- 默认 N=6，可用环境变量覆盖：`DSH_SELFMEM_INTERVAL`。
+- `evolve_status` 一般不用手动调——提醒来了再查，做完复盘再 complete。
+
+```
+evolve_status { action: "check" }    // 当前累计回合数、是否到期
+evolve_status { action: "complete" } // 复盘做完，复位计数
+```
 ## 数据
 
 纯 JSONL，一行一条，坏了只坏一行：
@@ -113,6 +131,7 @@ handoff { action: "history", n: 5 }
 - **不拆成十几个工具**。一个工具一个 `action`，省的是每轮都要付的 prompt 钱。
 - **不自动写**。什么时候记、记什么，得模型自己决定。自动记出来的全是流水账。
 - **不删就完了**。挤掉一条必须留折痕，不然你不知道自己少了什么。
+- **不直接调 LLM 复盘**。旧版 review 直接调 LLM 做复盘经常 timeout，改为只注入提醒，让主 LLM 自己决定记什么。
 
 ## License
 

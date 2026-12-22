@@ -1,3 +1,6 @@
-- insert:
-    - id: selfmem
-      name: dsh-selfmem
+# dsh-selfmem 的宿主注入补丁。
+#
+# 留空是刻意的：官方 assembly（bundles 装配）已能加载 dsh-selfmem，
+# 插件自带 insert 会与注入 entry 撞 duplicate loader entry id，并形成双实例。
+# 见 dsh-memory 的 cordis.patch.yml 同款处理。
+[]

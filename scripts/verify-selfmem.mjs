@@ -1,0 +1,122 @@
+// dsh-selfmem 自检：不依赖宿主，纯跑核心逻辑（三本账 + 自进化计数）。
+// 用法：npm test。覆盖：三本账读写、自进化计数幂等、到期注入，
+// 以及两个防「时刻报错」场景——systemPrompt 通道缺失、PTC 空事件。
+//
+// 数据目录隔离：三本账走 store.mjs 的 HOME（DSH_HOME 环境变量）。
+// 必须在 import 前设好，故用动态 import。
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const DIR = mkdtempSync(join(tmpdir(), 'selfmem-'))
+process.env.DSH_HOME = DIR
+
+const { writeNote, listNotes, LIMIT } = await import('../lib/selfnote.mjs')
+const judge = await import('../lib/judge.mjs')
+const { writeHandoff, readHandoff } = await import('../lib/handoff.mjs')
+const { createEvolve } = await import('../lib/evolve.mjs')
+
+test('selfnote：写满 LIMIT 挤掉最旧并留折痕', () => {
+  for (let i = 0; i < LIMIT + 2; i += 1) writeNote('note-' + i, 'i')
+  const notes = listNotes().items
+  assert.equal(notes.length, LIMIT)
+  assert.equal(notes[0].text, 'note-2') // 最早两条被挤掉
+})
+
+test('judge：记录与未到期判定', () => {
+  const r = judge.record('判断A', { due: 1 })
+  assert.equal(r.ok, true)
+  assert.equal(judge.pending().total, 0) // due=1天，未到期
+  assert.equal(judge.all().total, 1)
+})
+
+test('handoff：写后读回', () => {
+  writeHandoff('停在这里')
+  const h = readHandoff()
+  assert.equal(h.empty, false)
+  assert.equal(h.text, '停在这里')
+})
+
+// 第 n 个回合的事件：turn/start 的 seq 各不相同，模拟真实多回合。
+function turnEvents(seq) {
+  return [{ type: 'turn/start', seq, data: { turn: 't' + seq } }, { type: 'user/message', data: { source: { kind: 'user' } } }]
+}
+function makeAgent(id, events) {
+  return { id, session: { header: { origin: 'user' }, ownEvents: () => events } }
+}
+function fireStopping(handlers, agent) {
+  const h = handlers.find((x) => x.ev === 'agent/turn-stopping')
+  if (h) h.fn({ agent })
+}
+
+test('evolve：只数真人回合，到期注入，complete 复位，状态落盘', () => {
+  const statePath = join(DIR, 'evolve.json')
+  const handlers = []
+  const snapshots = []
+  const ctx = {
+    effect: (fn) => fn(),
+    on: (ev, fn) => handlers.push({ ev, fn }),
+    systemPrompt: { context: (o) => snapshots.push(o) },
+  }
+  const pluginTurn = [{ type: 'turn/start', seq: 0, data: { turn: 'tp' } }, { type: 'user/message', data: { source: { kind: 'plugin' } } }]
+  const evolve = createEvolve(ctx, { interval: 3, statePath })
+  assert.equal(handlers.filter((h) => h.ev === 'agent/turn-stopping').length, 1)
+  assert.equal(snapshots.length, 1)
+
+  fireStopping(handlers, makeAgent('a1', pluginTurn)) // 插件唤醒回合不计
+  assert.equal(evolve.turnsOf(), 0)
+
+  fireStopping(handlers, makeAgent('a1', turnEvents(1)))
+  fireStopping(handlers, makeAgent('a1', turnEvents(2)))
+  assert.equal(evolve.turnsOf(), 2)
+  assert.equal(evolve.due(), false)
+
+  fireStopping(handlers, makeAgent('a1', turnEvents(3))) // 第 3 回合到期
+  assert.equal(evolve.due(), true)
+  const text = snapshots[0].text({ agent: makeAgent('a1', []) })
+  assert.ok(text.includes('自进化到期'))
+
+  assert.ok(existsSync(statePath))
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).sessions.a1.turns, 3)
+
+  evolve.complete()
+  assert.equal(evolve.turnsOf(), 0)
+})
+
+test('evolve：同回合重复收尾只计一次（幂等）', () => {
+  const statePath = join(DIR, 'evolve2.json')
+  const handlers = []
+  const ctx = { effect: (fn) => fn(), on: (ev, fn) => handlers.push({ ev, fn }), systemPrompt: { context: () => {} } }
+  const events = turnEvents(9)
+  const a = makeAgent('a2', events)
+  const evolve = createEvolve(ctx, { interval: 2, statePath })
+  fireStopping(handlers, a); fireStopping(handlers, a); fireStopping(handlers, a)
+  assert.equal(evolve.turnsOf(), 1)
+})
+
+test('evolve：systemPrompt 通道缺失时不抛，计数照常', () => {
+  const statePath = join(DIR, 'evolve3.json')
+  const handlers = []
+  const ctx = { effect: (fn) => fn(), on: (ev, fn) => handlers.push({ ev, fn }) }
+  let threw = false
+  try {
+    const evolve = createEvolve(ctx, { interval: 2, statePath })
+    fireStopping(handlers, makeAgent('a3', turnEvents(1)))
+    assert.equal(evolve.turnsOf(), 1, '注入通道缺失不影响计数')
+  } catch (e) { threw = true; console.error(e) }
+  assert.equal(threw, false, '不应因 systemPrompt 缺失而抛错')
+})
+
+test('evolve：PTC 空事件（无 turn/start）不计数、不报错', () => {
+  const statePath = join(DIR, 'evolve4.json')
+  const handlers = []
+  const ctx = { effect: (fn) => fn(), on: (ev, fn) => handlers.push({ ev, fn }), systemPrompt: { context: () => {} } }
+  const a = makeAgent('a4', [])
+  const evolve = createEvolve(ctx, { interval: 2, statePath })
+  fireStopping(handlers, a) // 事件为空：找不到 turn/start，安全跳过
+  assert.equal(evolve.turnsOf(), 0)
+})
+
+test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
