@@ -29,14 +29,14 @@
 在应用里装：
 
 1. 设置 → 插件（或者插件市场）
-2. 装 `github:wuying1630/dsh-selfmem`，或者搜 `dsh-selfmem`
+2. 装 `github:nevercanner/dsh-selfmem`，或者搜 `dsh-selfmem`
 
 ### web / headless / 自己起的 profile
 
 命令行装，`--profile` 不能省（后面的 `add` 是 pnpm 参数）：
 
 ```bash
-dsh plugin --profile web add github:wuying1630/dsh-selfmem
+dsh plugin --profile web add github:nevercanner/dsh-selfmem
 
 # 或者从 npm（发布之后）
 dsh plugin --profile web add dsh-selfmem
