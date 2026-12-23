@@ -119,4 +119,24 @@ test('evolve：PTC 空事件（无 turn/start）不计数、不报错', () => {
   assert.equal(evolve.turnsOf(), 0)
 })
 
+test('写入校验：非字符串参数被拒绝（防 [object Object] 坏账）', () => {
+  assert.equal(writeNote({ text: 'x' }).ok, false, '对象进 writeNote 必须被拒')
+  assert.match(writeNote({ text: 'x' }).error, /字符串/)
+  assert.equal(writeNote(42).ok, false)
+  assert.equal(writeHandoff({ text: '停在这' }).ok, false, '对象进 writeHandoff 必须被拒')
+  assert.equal(judge.record({ claim: '判断B' }).ok, false, '对象进 judge.record 必须被拒')
+  // 正常写入不受影响
+  assert.equal(writeNote('真笔记', '理由').ok, true)
+  assert.equal(writeHandoff('真交接').ok, true)
+  assert.equal(judge.record('判断C', { due: 1 }).ok, true)
+})
+
+test('evolve：statePath 缺省时落盘默认路径（重启不归零）', () => {
+  const handlers = []
+  const ctx = { effect: (fn) => fn(), on: (ev, fn) => handlers.push({ ev, fn }), systemPrompt: { context: () => {} } }
+  const evolve = createEvolve(ctx, { interval: 2 }) // 不传 statePath，用默认
+  fireStopping(handlers, makeAgent('a5', turnEvents(5)))
+  assert.ok(existsSync(join(DIR, 'selfmem-evolve.json')), '默认状态文件应落在 DSH_HOME 下')
+})
+
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
