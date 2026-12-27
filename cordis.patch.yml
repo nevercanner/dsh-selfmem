@@ -1,6 +1,14 @@
-# dsh-selfmem 的宿主注入补丁。
+# dsh-selfmem · Loader 补丁
 #
-# 留空是刻意的：官方 assembly（bundles 装配）已能加载 dsh-selfmem，
-# 插件自带 insert 会与注入 entry 撞 duplicate loader entry id，并形成双实例。
-# 见 dsh-memory 的 cordis.patch.yml 同款处理。
-[]
+# 2026-12-28：市场详情页「包含的组件」此前显示「这个插件不包含任何组件」——
+# 因为本文件留空 []，市场页 rows 取自 bundle patch 的 insert。
+# dsh-task-ledger 等 npm 插件都在这里声明 insert，详情页才能显示组件。
+#
+# 注入路径（loader.create）不需要 insert——插件自带 insert 会与注入 entry
+# 撞 duplicate loader entry id，并形成双实例。见 dsh-memory 的 cordis.patch.yml
+# 同款处理。因此：npm 安装/市场页走本 insert；desktop profile 已移除重复的
+# profile insert 行（2026-12-09 加的），由本文件统一提供，避免双实例。
+- insert:
+    - id: dsh-selfmem
+      name: dsh-selfmem
+      config: {}
