@@ -167,4 +167,33 @@ test('evolve：到达阈值由宿主写达尔文触发条，字段对齐 + 写�
   assert.equal(listTriggers(1000).at(-1).status, 'done', 'complete 回填触发条')
 })
 
+test('evolve_darwin：resolve 单向 pending→done，拒绝回退/重复回填/非法值域/删行', async () => {
+  const { resolveTrigger, recordTrigger, TRIGGER_STATUS } = await import('../lib/evolve-darwin.mjs')
+  const row = recordTrigger({ agentId: 'a7', turns: 6, interval: 6 })
+  assert.equal(row.status, TRIGGER_STATUS.PENDING)
+  assert.equal(resolveTrigger(row.id, 'pending').ok, false, '拒绝回退为 pending')
+  assert.throws(() => resolveTrigger(row.id, 'keep'), /触发状态非法/)
+  const first = resolveTrigger(row.id, 'done', '验收')
+  assert.equal(first.ok, true)
+  const second = resolveTrigger(row.id, 'done')
+  assert.equal(second.ok, false, '已 done 不得重复回填')
+  const back = resolveTrigger(row.id, 'pending')
+  assert.equal(back.ok, false, '不得回退为 pending')
+  const lines = readFileSync(TRIGGER_FILE, 'utf8').trim().split('\n')
+  assert.equal(lines.length, listTriggers(1000).length, '行数未被删改')
+  assert.equal(listTriggers(1000).find(r => r.id === row.id).status, 'done')
+})
+
+test('migrateLegacy：显式数据目录已有账本时不覆盖、不重复追加', async () => {
+  const { HOME, LEGACY_HOME, load } = await import('../lib/store.mjs')
+  assert.notEqual(HOME, LEGACY_HOME)
+  const { writeNote } = await import('../lib/selfnote.mjs')
+  const before = load('self-note')
+  writeNote('重复迁移防护测试', 'verify')
+  const after = load('self-note')
+  assert.equal(after.length, before.length, '账本已满 LIMIT 时只折叠最旧一条，不重复搬运旧账')
+  assert.equal(after.at(-1).id, before.at(-1).id + 1, '只追加一条')
+  assert.equal(after.at(-1).text, '重复迁移防护测试')
+})
+
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
