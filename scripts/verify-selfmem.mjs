@@ -2,21 +2,23 @@
 // 用法：npm test。覆盖：三本账读写、自进化计数幂等、到期注入，
 // 以及两个防「时刻报错」场景——systemPrompt 通道缺失、PTC 空事件。
 //
-// 数据目录隔离：三本账走 store.mjs 的 HOME（DSH_HOME 环境变量）。
+// 数据目录隔离：三本账走 store.mjs 的 HOME（DSH_SELFMEM_DATA_DIR 环境变量）。
 // 必须在 import 前设好，故用动态 import。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const DIR = mkdtempSync(join(tmpdir(), 'selfmem-'))
-process.env.DSH_HOME = DIR
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const DIR = mkdtempSync(join(ROOT, '.selftest-'))
+process.env.DSH_SELFMEM_DATA_DIR = DIR
 
 const { writeNote, listNotes, LIMIT } = await import('../lib/selfnote.mjs')
 const judge = await import('../lib/judge.mjs')
 const { writeHandoff, readHandoff } = await import('../lib/handoff.mjs')
 const { createEvolve } = await import('../lib/evolve.mjs')
+const { listTriggers, TRIGGER_FILE } = await import('../lib/evolve-darwin.mjs')
 
 test('selfnote：写满 LIMIT 挤掉最旧并留折痕', () => {
   for (let i = 0; i < LIMIT + 2; i += 1) writeNote('note-' + i, 'i')
@@ -137,6 +139,32 @@ test('evolve：statePath 缺省时落盘默认路径（重启不归零）', () =
   const evolve = createEvolve(ctx, { interval: 2 }) // 不传 statePath，用默认
   fireStopping(handlers, makeAgent('a5', turnEvents(5)))
   assert.ok(existsSync(join(DIR, 'selfmem-evolve.json')), '默认状态文件应落在 DSH_HOME 下')
+})
+
+test('evolve：到达阈值由宿主写达尔文触发条，字段对齐 + 写后读回 + complete 回填', () => {
+  const statePath = join(DIR, 'evolve-darwin.json')
+  const handlers = []
+  const ctx = { effect: (fn) => fn(), on: (ev, fn) => handlers.push({ ev, fn }), systemPrompt: { context: () => {} } }
+  const evolve = createEvolve(ctx, { interval: 2, statePath })
+  const before = listTriggers(1000).length
+  fireStopping(handlers, makeAgent('a6', turnEvents(11)))
+  assert.equal(listTriggers(1000).length, before, '未到阈值不写触发')
+  fireStopping(handlers, makeAgent('a6', turnEvents(12))) // 第 2 回合到达阈值，宿主写触发
+  const rows = listTriggers(1000)
+  assert.equal(rows.length, before + 1)
+  const row = rows.at(-1)
+  for (const k of ['timestamp', 'skill', 'status', 'dimension', 'note', 'eval_mode']) assert.ok(k in row, `字段 ${k} 对齐 results.tsv`)
+  assert.equal(row.status, 'pending')
+  assert.equal(row.eval_mode, 'e0')
+  assert.equal(row.agentId, 'a6')
+  assert.equal(row.turns, 2)
+  assert.match(row.command, /darwin\.py.* check/)
+  const raw = readFileSync(TRIGGER_FILE, 'utf8').split('\n').filter(Boolean).at(-1)
+  assert.equal(raw, JSON.stringify(row), '写后读回一致')
+  fireStopping(handlers, makeAgent('a6', turnEvents(12))) // 同回合重复收尾
+  assert.equal(listTriggers(1000).length, before + 1, '同回合不重复触发')
+  evolve.complete(makeAgent('a6', turnEvents(12)))
+  assert.equal(listTriggers(1000).at(-1).status, 'done', 'complete 回填触发条')
 })
 
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
