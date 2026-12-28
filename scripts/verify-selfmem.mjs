@@ -204,6 +204,16 @@ test('evolve_darwin：resolve 要求 results.tsv 消费证据，单向 pending�
   assert.equal(listTriggers(1000).find(r => r.id === weekly.id).status, 'pending', 'weekly 与 turn 来源可共存')
 })
 
+test('consumptionEvidence：note 首尾空格 + 仅 run_id 子串（无 #id）同样命中', async () => {
+  const { consumptionEvidence, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
+  const row = { id: 77, timestamp: '2026-12-28T23:44:00.000Z', run_id: 'weekly-2026-12-28-evolve-darwin' }
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:45\t-\tdarwin-skill\t-\t-\tbaseline\t-\t  consumed weekly-2026-12-28-evolve-darwin  \te0\n`)
+  const hit = consumptionEvidence(row)
+  assert.ok(hit, '仅 run_id 子串 + trim 命中')
+  assert.equal(hit.note, 'consumed weekly-2026-12-28-evolve-darwin')
+  assert.equal(hit.eval_mode, 'e0')
+})
+
 test('migrateLegacy：显式数据目录已有账本时不覆盖、不重复追加', async () => {
   const { HOME, LEGACY_HOME, load } = await import('../lib/store.mjs')
   assert.notEqual(HOME, LEGACY_HOME)
