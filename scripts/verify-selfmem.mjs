@@ -22,6 +22,13 @@ const { writeHandoff, readHandoff } = await import('../lib/handoff.mjs')
 const { createEvolve } = await import('../lib/evolve.mjs')
 const { listTriggers, TRIGGER_FILE } = await import('../lib/evolve-darwin.mjs')
 
+// results.tsv 的 timestamp 按本地时钟写，触发条 timestamp 是 UTC ISO；fixture 需转换到同一时钟
+const localStamp = (iso) => {
+  const d = new Date(iso)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
 test('selfnote：写满 LIMIT 挤掉最旧并留折痕', () => {
   for (let i = 0; i < LIMIT + 2; i += 1) writeNote('note-' + i, 'i')
   const notes = listNotes().items
@@ -161,13 +168,13 @@ test('evolve：到达阈值由宿主写达尔文触发条，字段对齐 + 写�
   assert.equal(row.agentId, 'a6')
   assert.equal(row.turns, 2)
   assert.equal(row.source, 'turn', '默认来源 turn')
-  assert.match(row.run_id, /^turn-\d{4}-\d{2}-\d{2}-a6$/, 'run_id 带 turn- 前缀')
+  assert.match(row.run_id, /^turn-\d{4}-\d{2}-\d{2}-a6-#\d+$/, 'run_id 带 turn- 前缀与 #id')
   assert.match(row.command, /darwin\.py.* check/)
   const raw = readFileSync(TRIGGER_FILE, 'utf8').split('\n').filter(Boolean).at(-1)
   assert.equal(raw, JSON.stringify(row), '写后读回一致')
   fireStopping(handlers, makeAgent('a6', turnEvents(12))) // 同回合重复收尾
   assert.equal(listTriggers(1000).length, before + 1, '同回合不重复触发')
-  writeFileSync(join(DIR, 'results.tsv'), `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n${row.timestamp.slice(0, 16)}\t-\tdarwin-skill\t-\t-\tbaseline\t-\tconsumed ${row.run_id}\te0\n`)
+  writeFileSync(join(DIR, 'results.tsv'), `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n${localStamp(row.timestamp)}\t-\tdarwin-skill\t-\t-\tbaseline\t-\tconsumed ${row.run_id}\te0\n`)
   evolve.complete(makeAgent('a6', turnEvents(12)))
   assert.equal(listTriggers(1000).at(-1).status, 'done', 'complete 回填触发条（有消费证据）')
 })
@@ -178,14 +185,14 @@ test('evolve_darwin：resolve 要求 results.tsv 消费证据，单向 pending�
   const row = recordTrigger({ agentId: 'a7', turns: 6, interval: 6 })
   assert.equal(row.status, TRIGGER_STATUS.PENDING)
   assert.equal(row.source, 'turn')
-  assert.match(row.run_id, /^turn-\d{4}-\d{2}-\d{2}-a7$/)
+  assert.match(row.run_id, /^turn-\d{4}-\d{2}-\d{2}-a7-#\d+$/)
   assert.equal(resolveTrigger(row.id, 'pending').ok, false, '拒绝回退为 pending')
   assert.throws(() => resolveTrigger(row.id, 'keep'), /触发状态非法/)
   const unconsumed = resolveTrigger(row.id, 'done', '验收')
   assert.equal(unconsumed.ok, false, '未消费 pending 拒绝回填，防止吞掉触发')
   assert.match(unconsumed.error, /尚未被达尔文流程消费/)
   assert.equal(consumptionEvidence(row), null)
-  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n${row.timestamp.slice(0, 16)}\t-\tdarwin-skill\t-\t-\tbaseline\t-\tconsumed ${row.run_id} #${row.id}\te0\n`)
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n${localStamp(row.timestamp)}\t-\tdarwin-skill\t-\t-\tbaseline\t-\tconsumed ${row.run_id} #${row.id}\te0\n`)
   assert.ok(consumptionEvidence(row), 'results.tsv 对应 run_id/#id 行构成消费证据')
   const first = resolveTrigger(row.id, 'done', '验收')
   assert.equal(first.ok, true)
@@ -206,12 +213,55 @@ test('evolve_darwin：resolve 要求 results.tsv 消费证据，单向 pending�
 
 test('consumptionEvidence：note 首尾空格 + 仅 run_id 子串（无 #id）同样命中', async () => {
   const { consumptionEvidence, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
-  const row = { id: 77, timestamp: '2026-12-28T23:44:00.000Z', run_id: 'weekly-2026-12-28-evolve-darwin' }
+  const row = { id: 77, timestamp: '2026-12-28T15:44:00.000Z', run_id: 'weekly-2026-12-28-evolve-darwin' }
   writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:45\t-\tdarwin-skill\t-\t-\tbaseline\t-\t  consumed weekly-2026-12-28-evolve-darwin  \te0\n`)
   const hit = consumptionEvidence(row)
   assert.ok(hit, '仅 run_id 子串 + trim 命中')
   assert.equal(hit.note, 'consumed weekly-2026-12-28-evolve-darwin')
   assert.equal(hit.eval_mode, 'e0')
+})
+
+test('consumptionEvidence：UTC/local 时钟对齐，旧行不误算新触发的已消费证据', async () => {
+  const { consumptionEvidence, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
+  const row = { id: 2, timestamp: '2026-12-28T16:02:17.118Z', run_id: 'turn-2026-12-28-a1-#2' }
+  // 23:49 本地 = 15:49 UTC，早于触发 16:02:17 UTC；即使 note 含 #2 或旧 run_id 也不得命中
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:49\t-\tdarwin-skill\t-\t-\te0-check\t-\t#2 run_id=turn-2026-12-28-a1\te0\n`)
+  assert.equal(consumptionEvidence(row), null, '旧行（UTC/local 错位）不构成新触发证据')
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:49\t-\tdarwin-skill\t-\t-\te0-check\t-\t#2 run_id=turn-2026-12-28-a1\te0\n2026-12-29T00:03\t-\tdarwin-skill\t-\t-\te0-check\t-\t#2 run_id=turn-2026-12-28-a1-#2\te0\n`)
+  const hit = consumptionEvidence(row)
+  assert.ok(hit, '新行命中')
+  assert.equal(hit.timestamp, '2026-12-29T00:03')
+})
+
+test('consumptionEvidence：真实事故复现——#1 旧行不构成同日第二次触发 #2 的证据', async () => {
+  const { consumptionEvidence, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
+  const agent = 'session-ada377ae-e825-4602-930b-1242e92b7b9c'
+  // #1 的结果行：本地 23:49（=15:49Z），note 含旧格式 run_id（无 #id）
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:49\t-\tdarwin-skill\t-\t-\te0-check\t-\t#1 run_id=turn-2026-12-28-${agent}\te0\n`)
+  // #2：UTC 16:02:17，旧格式 run_id 与 #1 完全相同
+  const second = { id: 2, timestamp: '2026-12-28T16:02:17.118Z', run_id: `turn-2026-12-28-${agent}` }
+  assert.equal(consumptionEvidence(second), null, '旧行时间早于 #2，run_id 撞车不得当证据')
+  // 新格式 run_id 带 #id：即便同一天同 agent 也唯一
+  const third = { id: 3, timestamp: '2026-12-28T16:05:00.000Z', run_id: `turn-2026-12-28-${agent}-#3` }
+  assert.equal(consumptionEvidence(third), null, '#3 新格式 run_id 不命旧行')
+})
+
+test('consumptionEvidence：token 边界——#2 不命中 #20，#3 不命中 #30', async () => {
+  const { consumptionEvidence, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:50\t-\tdarwin-skill\t-\t-\te0-check\t-\t#20 run_id=turn-2026-12-28-a1-#20\te0\n`)
+  const row = { id: 2, timestamp: '2026-12-28T15:49:00.000Z', run_id: 'turn-2026-12-28-a1-#2' }
+  assert.equal(consumptionEvidence(row), null, '#2 不得命中 #20 行')
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:50\t-\tdarwin-skill\t-\t-\te0-check\t-\t#2 run_id=turn-2026-12-28-a1-#2\te0\n`)
+  assert.ok(consumptionEvidence(row), '#2 命中明确的 #2 行')
+})
+
+test('recordTrigger：同日同 agent 多次触发 run_id 唯一（带 #id）', async () => {
+  const { recordTrigger, listTriggers } = await import('../lib/evolve-darwin.mjs')
+  const a = recordTrigger({ agentId: 'a1', turns: 6, interval: 6 })
+  const b = recordTrigger({ agentId: 'a1', turns: 11, interval: 6 })
+  assert.notEqual(a.run_id, b.run_id, 'run_id 必须唯一')
+  assert.ok(b.run_id.endsWith(`#${b.id}`), 'run_id 带 #id 后缀')
+  assert.equal(listTriggers(10).filter(r => r.run_id === a.run_id).length, 1, '旧触发 run_id 不撞车')
 })
 
 test('migrateLegacy：显式数据目录已有账本时不覆盖、不重复追加', async () => {
@@ -275,6 +325,23 @@ test('提醒文案按状态分支：turns > interval 且无 pending 报异常态
   createEvolve(ctx, { interval: 6, statePath })
   const text = prompts[0].text({ agent: makeAgent('a-err', []) })
   assert.ok(text.includes('异常态'), '越过阈值无 pending 时显式报异常态')
+})
+
+test('repairFalseDone：done 无证据恢复 pending，有证据保持 done，幂等', async () => {
+  const { repairFalseDone, TRIGGER_FILE, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
+  const ts = '2026-12-29T00:00:00.000Z'
+  const mk = (id, status) => JSON.stringify({ id, timestamp: ts, skill: 'darwin-skill', status, dimension: '-', note: 'n', eval_mode: 'e0', run_id: `turn-2026-12-29-x-#${id}` })
+  writeFileSync(TRIGGER_FILE, [mk(1, 'done'), mk(2, 'done'), mk(3, 'pending')].join('\n') + '\n')
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n${localStamp(ts)}\t-\tdarwin-skill\t-\t-\tbaseline\t-\tconsumed #1\te0\n`)
+  const first = repairFalseDone()
+  assert.deepEqual(first.repaired, [2], '只有无证据的 done 行被恢复')
+  const rows = listTriggers(1000)
+  assert.equal(rows.find(r => r.id === 1).status, 'done', '有证据的 done 保持')
+  assert.equal(rows.find(r => r.id === 2).status, 'pending', '无证据恢复 pending')
+  assert.ok(rows.find(r => r.id === 2).note.includes('repaired(v0.3.7)'))
+  assert.equal(rows.find(r => r.id === 3).status, 'pending', '原本 pending 不动')
+  const again = repairFalseDone()
+  assert.deepEqual(again.repaired, [], '幂等：第二次无改动')
 })
 
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
