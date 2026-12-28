@@ -232,4 +232,49 @@ test('入口链接：lib/index.js 无重复声明等链接期错误', async () =
   assert.equal(typeof mod.apply, 'function')
 })
 
+test('阈值缺口幂等补写：turns >= interval 且无 pending 时补写一次，不重复', async () => {
+  const statePath = join(DIR, 'evolve-gap.json')
+  writeFileSync(statePath, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), lastAgentId: 'a-gap', sessions: { 'a-gap': { turns: 7, ts: Date.now() } } }))
+  const handlers = []
+  const prompts = []
+  const ctx = { effect: (fn) => fn(), on: (ev, fn) => handlers.push({ ev, fn }), systemPrompt: { context: (p) => prompts.push(p) } }
+  const evolve = createEvolve(ctx, { interval: 6, statePath })
+  const before = listTriggers(1000).filter(r => r.agentId === 'a-gap').length
+  fireStopping(handlers, makeAgent('a-gap', turnEvents(101)))
+  const written = listTriggers(1000).filter(r => r.agentId === 'a-gap')
+  assert.equal(written.length, before + 1, '越过阈值且无 pending 时补写触发')
+  assert.equal(written.at(-1).turns, 8)
+  fireStopping(handlers, makeAgent('a-gap', turnEvents(102)))
+  assert.equal(listTriggers(1000).filter(r => r.agentId === 'a-gap').length, before + 1, '已有 pending 不重复写')
+  const text = prompts[0].text({ agent: makeAgent('a-gap', []) })
+  assert.ok(text.includes('evidence') && text.includes('#' + written.at(-1).id), 'pending 分支文案指向消费证据')
+})
+
+test('跨进程 complete 文件信号：宿主下一回合同步磁盘计数，不静默停摆', async () => {
+  const statePath = join(DIR, 'evolve-cross.json')
+  const { saveEvolveState } = await import('../lib/evolve.mjs')
+  const handlers = []
+  const ctx = { effect: (fn) => fn(), on: (ev, fn) => handlers.push({ ev, fn }), systemPrompt: { context: () => {} } }
+  const evolve = createEvolve(ctx, { interval: 2, statePath })
+  fireStopping(handlers, makeAgent('a-sync', turnEvents(201)))
+  fireStopping(handlers, makeAgent('a-sync', turnEvents(202)))
+  assert.equal(evolve.turnsOf({ id: 'a-sync' }), 2)
+  const before = listTriggers(1000).filter(r => r.agentId === 'a-sync').length
+  // 模拟另一进程调用 evolve_status complete：只写磁盘，宿主内存态不感知
+  saveEvolveState(statePath, { version: 1, lastAgentId: null, sessions: {} })
+  fireStopping(handlers, makeAgent('a-sync', turnEvents(203)))
+  assert.equal(evolve.turnsOf({ id: 'a-sync' }), 1, '宿主下一回合读磁盘同步，从 0 重新计数')
+  assert.equal(listTriggers(1000).filter(r => r.agentId === 'a-sync').length, before, '不重复写触发')
+})
+
+test('提醒文案按状态分支：turns > interval 且无 pending 报异常态', async () => {
+  const statePath = join(DIR, 'evolve-anomaly.json')
+  writeFileSync(statePath, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), lastAgentId: 'a-err', sessions: { 'a-err': { turns: 9, ts: Date.now() } } }))
+  const prompts = []
+  const ctx = { effect: (fn) => fn(), on: () => () => {}, systemPrompt: { context: (p) => prompts.push(p) } }
+  createEvolve(ctx, { interval: 6, statePath })
+  const text = prompts[0].text({ agent: makeAgent('a-err', []) })
+  assert.ok(text.includes('异常态'), '越过阈值无 pending 时显式报异常态')
+})
+
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
