@@ -113,6 +113,19 @@ handoff { action: "history", n: 5 }
 evolve_status { action: "check" }    // 当前累计回合数、是否到期
 evolve_status { action: "complete" } // 复盘做完，复位计数
 ```
+
+### 重启验收挂针（自动激活）
+
+宿主完全重启加载本插件后，挂针经 `systemPrompt` 自动激活：对目标触发条（默认 `#3`，可用 `DSH_SELFMEM_PIN_TARGET` 覆盖）跑一次只读验收，结论写入独立报告 `data/evolve-pin-report.json`，并在快照注入一行 PASS/FAIL 摘要；目标未落盘时保持 `waiting`，落盘当回合立即评估。
+
+验收项：`run_id` 带 `-#id` 且全账唯一、`source/status/eval_mode` 完整、未消费时 `consumptionEvidence` 不误命中旧行（已消费时证据须归属本条）、分钟 epoch 时钟归一探针、`#id` 数字边界探针、生产账零写入（前后 SHA-256 比对）。
+
+铁律：对 `evolve-triggers.jsonl` 与 `results.tsv` 严格只读，绝不调 `resolveTrigger` / `repairFalseDone` / `evolve_status complete`，只写独立报告。
+
+```
+evolve_pin { action: "check" }   // 只读评估，不写任何文件
+evolve_pin { action: "refresh" } // 重新评估并写独立报告
+```
 ## 数据
 
 纯 JSONL，一行一条，坏了只坏一行：

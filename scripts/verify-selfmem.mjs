@@ -344,4 +344,59 @@ test('repairFalseDone：done 无证据恢复 pending，有证据保持 done，�
   assert.deepEqual(again.repaired, [], '幂等：第二次无改动')
 })
 
+test('重启验收挂针：目标未落盘 waiting，落盘后只读 PASS，生产账零写入且报告写后读回', async () => {
+  const { evaluatePin, writePinReport, createRebootPin, DEFAULT_PIN_REPORT } = await import('../lib/evolve-pin.mjs')
+  const { TRIGGER_FILE, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
+  const reportPath = join(DIR, 'pin-report.json')
+  // waiting：无触发账
+  try { rmSync(TRIGGER_FILE, { force: true }) } catch {}
+  try { rmSync(RESULTS_TSV, { force: true }) } catch {}
+  const waiting = evaluatePin({ targetId: 3 })
+  assert.equal(waiting.state, 'waiting')
+  assert.equal(waiting.pass, null)
+
+  // fixture：#1/#2 旧证据行（本地时钟 23:49），#3 新触发（UTC 16:18），run_id 带 -#3 且未消费
+  const ts3 = '2026-12-28T16:18:05.077Z'
+  const oldRun = 'turn-2026-12-28-session-x'
+  const mk = (id, status, run_id) => JSON.stringify({ id, timestamp: ts3, skill: 'darwin-skill', status, dimension: '-', note: `evolve due: ${id}/6`, eval_mode: 'e0', agentId: 'session-x', turns: id, interval: 6, source: 'turn', run_id })
+  writeFileSync(TRIGGER_FILE, [mk(1, 'done', oldRun), mk(2, 'done', oldRun), mk(3, 'pending', `${oldRun}-#3`)].join('\n') + '\n')
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n2026-12-28T23:49\t-\tdarwin-skill\t-\t-\te0-check\t-\t#1 run_id=${oldRun} 旧证据\te0\n`)
+  const pass = evaluatePin({ targetId: 3 })
+  assert.equal(pass.state, 'pass', JSON.stringify(pass.checks))
+  assert.equal(pass.pass, true)
+  assert.equal(pass.noProductionWrite.status, 'PASS')
+  assert.equal(pass.target.run_id, `${oldRun}-#3`)
+
+  // 报告写后读回
+  writePinReport(pass, reportPath)
+  assert.deepEqual(JSON.parse(readFileSync(reportPath, 'utf8')), pass)
+
+  // 重启自动激活：systemPrompt 通道注入 PASS 摘要，且只写独立报告
+  const prompts = []
+  const ctx = { effect: (fn) => fn(), on: () => () => {}, systemPrompt: { context: (p) => prompts.push(p) } }
+  createRebootPin(ctx, { targetId: 3, reportPath })
+  const text = prompts[0].text({})
+  assert.ok(text.includes('重启验收挂针') && text.includes('PASS'), '重启后自动注入 PASS 结论')
+
+  // 撞号/旧格式必须 FAIL，不产生假阳性
+  writeFileSync(TRIGGER_FILE, [mk(1, 'done', oldRun), mk(2, 'done', oldRun), mk(3, 'pending', oldRun)].join('\n') + '\n')
+  const fail = evaluatePin({ targetId: 3 })
+  assert.equal(fail.state, 'fail')
+  assert.ok(fail.checks[0].status === 'FAIL', 'run_id 撞号被拒')
+  assert.equal(fail.noProductionWrite.status, 'PASS')
+  assert.equal(DEFAULT_PIN_REPORT.endsWith('evolve-pin-report.json'), true)
+})
+
+test('入口链接：lib/index.js 动态 import 并注册只读挂针工具 evolve_pin', async () => {
+  const tools = new Map()
+  const ctx = { tools: { register: (t) => tools.set(t.name, t) }, effect: (fn) => fn(), on: () => () => {}, systemPrompt: { context: () => {} } }
+  const mod = await import('../lib/index.js')
+  mod.apply(ctx)
+  const pin = tools.get('evolve_pin')
+  assert.ok(pin, 'evolve_pin 已注册')
+  const res = await pin.execute({ action: 'check' })
+  assert.equal(res.ok, true)
+  assert.ok(['pass', 'fail', 'waiting'].includes(res.state))
+})
+
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
