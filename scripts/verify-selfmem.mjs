@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url'
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const DIR = mkdtempSync(join(ROOT, '.selftest-'))
 process.env.DSH_SELFMEM_DATA_DIR = DIR
+process.env.DSH_EVOLVE_DARWIN_SKILL = DIR // 隔离 results.tsv 消费证据
+const { writeFileSync } = await import('node:fs')
 
 const { writeNote, listNotes, LIMIT } = await import('../lib/selfnote.mjs')
 const judge = await import('../lib/judge.mjs')
@@ -165,20 +167,29 @@ test('evolve：到达阈值由宿主写达尔文触发条，字段对齐 + 写�
   assert.equal(raw, JSON.stringify(row), '写后读回一致')
   fireStopping(handlers, makeAgent('a6', turnEvents(12))) // 同回合重复收尾
   assert.equal(listTriggers(1000).length, before + 1, '同回合不重复触发')
+  writeFileSync(join(DIR, 'results.tsv'), `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n${row.timestamp.slice(0, 16)}\t-\tdarwin-skill\t-\t-\tbaseline\t-\tconsumed ${row.run_id}\te0\n`)
   evolve.complete(makeAgent('a6', turnEvents(12)))
-  assert.equal(listTriggers(1000).at(-1).status, 'done', 'complete 回填触发条')
+  assert.equal(listTriggers(1000).at(-1).status, 'done', 'complete 回填触发条（有消费证据）')
 })
 
-test('evolve_darwin：resolve 单向 pending→done，拒绝回退/重复回填/非法值域/删行', async () => {
-  const { resolveTrigger, recordTrigger, TRIGGER_STATUS } = await import('../lib/evolve-darwin.mjs')
+test('evolve_darwin：resolve 要求 results.tsv 消费证据，单向 pending→done，拒绝回退/重复回填/非法值域/删行', async () => {
+  const { resolveTrigger, recordTrigger, consumptionEvidence, TRIGGER_STATUS, RESULTS_TSV } = await import('../lib/evolve-darwin.mjs')
+  try { rmSync(RESULTS_TSV, { force: true }) } catch {}
   const row = recordTrigger({ agentId: 'a7', turns: 6, interval: 6 })
   assert.equal(row.status, TRIGGER_STATUS.PENDING)
   assert.equal(row.source, 'turn')
   assert.match(row.run_id, /^turn-\d{4}-\d{2}-\d{2}-a7$/)
   assert.equal(resolveTrigger(row.id, 'pending').ok, false, '拒绝回退为 pending')
   assert.throws(() => resolveTrigger(row.id, 'keep'), /触发状态非法/)
+  const unconsumed = resolveTrigger(row.id, 'done', '验收')
+  assert.equal(unconsumed.ok, false, '未消费 pending 拒绝回填，防止吞掉触发')
+  assert.match(unconsumed.error, /尚未被达尔文流程消费/)
+  assert.equal(consumptionEvidence(row), null)
+  writeFileSync(RESULTS_TSV, `timestamp\tcommit\tskill\told_score\tnew_score\tstatus\tdimension\tnote\teval_mode\n${row.timestamp.slice(0, 16)}\t-\tdarwin-skill\t-\t-\tbaseline\t-\tconsumed ${row.run_id} #${row.id}\te0\n`)
+  assert.ok(consumptionEvidence(row), 'results.tsv 对应 run_id/#id 行构成消费证据')
   const first = resolveTrigger(row.id, 'done', '验收')
   assert.equal(first.ok, true)
+  assert.equal(first.evidence.eval_mode, 'e0')
   const second = resolveTrigger(row.id, 'done')
   assert.equal(second.ok, false, '已 done 不得重复回填')
   const back = resolveTrigger(row.id, 'pending')
