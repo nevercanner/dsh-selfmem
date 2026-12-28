@@ -216,4 +216,10 @@ test('migrateLegacy：显式数据目录已有账本时不覆盖、不重复追�
   assert.equal(after.at(-1).text, '重复迁移防护测试')
 })
 
+test('入口链接：lib/index.js 无重复声明等链接期错误', async () => {
+  const mod = await import('../lib/index.js')
+  assert.equal(mod.name, 'selfmem')
+  assert.equal(typeof mod.apply, 'function')
+})
+
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
